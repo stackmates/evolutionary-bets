@@ -1,7 +1,7 @@
 //! Program-computed settlement: `true`, `false`, or `void`.
 
 use crate::error::Error;
-use crate::freeze::{frozen_before_resolution, require_frozen};
+use crate::freeze::{require_frozen, require_in_time, require_team_forecast};
 use crate::limits::{check_finite, check_https_uri, check_len, MAX_ID_LEN, MAX_TEXT_LEN};
 use crate::record::{Direction, PredictionRecord, ThresholdVerdict, Verdict, VerdictDetail};
 
@@ -38,7 +38,12 @@ pub fn record_actual(record: &mut PredictionRecord, input: ActualInput) -> Resul
         });
     }
     check_len("verifier_id", &input.verifier_id, MAX_ID_LEN)?;
-    if input.verifier_id == record.forecaster_id {
+    if input.verifier_id == record.forecaster_id
+        || record
+            .team()
+            .iter()
+            .any(|f| f.forecaster_id == input.verifier_id)
+    {
         return Err(Error::VerifierIsForecaster {
             id: input.verifier_id,
         });
@@ -64,6 +69,14 @@ pub fn record_actual(record: &mut PredictionRecord, input: ActualInput) -> Resul
             claim_id: record.claim_id.clone(),
             field: "actual_at",
         });
+    }
+    let frozen_at = record.frozen_at.as_deref().unwrap_or_default();
+    require_in_time(record, frozen_at, Some(&input.actual_at))?;
+    for forecast in record.team() {
+        // An unfrozen team forecast is simply not scored; a changed one is refused.
+        if forecast.forecast_digest.is_some() {
+            require_team_forecast(record, forecast)?;
+        }
     }
     if let Some(text) = input.resolved_outcome.as_deref() {
         check_len("resolved_outcome", text, MAX_TEXT_LEN)?;
@@ -96,7 +109,7 @@ pub fn record_actual(record: &mut PredictionRecord, input: ActualInput) -> Resul
         None
     };
     record.brier = computed.brier;
-    let _ = frozen_before_resolution(record);
+    crate::score::score_team(record);
     Ok(computed.verdict)
 }
 
@@ -174,8 +187,11 @@ fn compute_settlement(record: &PredictionRecord, input: &ActualInput) -> Result<
     })
 }
 
-/// Numeric 11 Nov arithmetic: reached the target (within tolerance, good
-/// direction) is pass; moved toward it is inconclusive; otherwise fail.
+/// Numeric 11 Nov arithmetic. With a non-zero tolerance the target is a
+/// two-sided band and landing inside it, ends included, is a pass; otherwise the
+/// target is a floor (up) or a ceiling (down). A miss that moved from the
+/// baseline toward the target but fell short is inconclusive; any other miss,
+/// including overshooting a band or having no baseline to compare, is fail.
 /// Mapping onto the headline: pass → true, o=1; fail → false, o=0;
 /// inconclusive → false, o=0, with `threshold_verdict` carrying inconclusive.
 pub fn compute_numeric(
@@ -183,43 +199,34 @@ pub fn compute_numeric(
     actual_value: f64,
 ) -> Result<VerdictDetail, Error> {
     check_finite("actual_value", actual_value)?;
-    let baseline = record
-        .baseline_value
-        .ok_or_else(|| Error::MissingRequiredField {
-            claim_id: record.claim_id.clone(),
-            field: "baseline_value",
-        })?;
-    let target = record
-        .target_value
-        .ok_or_else(|| Error::MissingRequiredField {
-            claim_id: record.claim_id.clone(),
-            field: "target_value",
-        })?;
-    let direction = record
-        .direction
-        .ok_or_else(|| Error::MissingRequiredField {
-            claim_id: record.claim_id.clone(),
-            field: "direction",
-        })?;
-    let tolerance = record.tolerance.unwrap_or(0.0);
-    let predicted_change = target - baseline;
-    let actual_change = actual_value - baseline;
-    let reached = match direction {
-        Direction::Down => actual_value <= target + tolerance,
-        Direction::Up => actual_value >= target - tolerance,
+    let missing = |field| Error::MissingRequiredField {
+        claim_id: record.claim_id.clone(),
+        field,
     };
-    let toward = sign(actual_change) == sign(predicted_change) && actual_change != 0.0;
+    let target = record.target_value.ok_or_else(|| missing("target_value"))?;
+    let reached = match (record.band(), record.direction) {
+        // Slack for binary rounding only, so 2.8 ± 0.3 includes 3.1.
+        (Some(band), _) => (actual_value - target).abs() <= band + 1e-12 * (target.abs() + band),
+        (None, Some(Direction::Down)) => actual_value <= target,
+        (None, Some(Direction::Up)) => actual_value >= target,
+        (None, None) => return Err(missing("direction")),
+    };
+    let predicted_change = record.baseline_value.map(|b| target - b);
+    let actual_change = record.baseline_value.map(|b| actual_value - b);
+    let fell_short = match (predicted_change, actual_change) {
+        (Some(p), Some(a)) => a != 0.0 && sign(a) == sign(p) && a.abs() < p.abs(),
+        _ => false,
+    };
     let threshold_verdict = if reached {
         ThresholdVerdict::Pass
-    } else if toward {
+    } else if fell_short {
         ThresholdVerdict::Inconclusive
     } else {
         ThresholdVerdict::Fail
     };
-    let accuracy = if predicted_change == 0.0 {
-        None
-    } else {
-        Some(((actual_change / predicted_change) * 100.0).round() / 100.0)
+    let accuracy = match (predicted_change, actual_change) {
+        (Some(p), Some(a)) if p != 0.0 => Some(((a / p) * 100.0).round() / 100.0),
+        _ => None,
     };
     Ok(VerdictDetail {
         predicted_change,
@@ -394,8 +401,8 @@ mod tests {
         let up = numeric_up();
         let pass = compute_numeric(&up, 2.0).unwrap();
         assert_eq!(pass.threshold_verdict, ThresholdVerdict::Pass);
-        assert_eq!(pass.predicted_change, 2.0);
-        assert_eq!(pass.actual_change, 2.0);
+        assert_eq!(pass.predicted_change, Some(2.0));
+        assert_eq!(pass.actual_change, Some(2.0));
         assert_eq!(pass.error, 0.0);
         assert_eq!(pass.accuracy, Some(1.0));
 

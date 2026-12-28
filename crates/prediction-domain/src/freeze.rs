@@ -1,32 +1,84 @@
 //! Freeze a record: write `prediction_digest` and `frozen_at`. Refuse mutations.
 
-use crate::digest::{check_digest, prediction_digest};
-use crate::error::Error;
-use crate::record::PredictionRecord;
+use std::collections::BTreeSet;
 
-/// Freeze `record` at `frozen_at` (ISO 8601). Idempotent when the digest already
-/// matches. Refuses if a stored digest does not match the current frozen fields.
+use crate::digest::{check_digest, prediction_digest, team_forecast_digest};
+use crate::error::Error;
+use crate::limits::{check_len, check_probability, iso_date, MAX_ID_LEN, MAX_TEXT_LEN};
+use crate::record::{PredictionRecord, TeamForecast};
+
+/// Freeze `record` and any new team forecasts at `frozen_at` (ISO 8601).
+/// Idempotent when the digests already match. Refuses if a stored digest does
+/// not match the current frozen fields, or if anything would be frozen on or
+/// after the resolution date. On refusal the record is unchanged.
 pub fn freeze(record: &mut PredictionRecord, frozen_at: &str) -> Result<(), Error> {
     record.validate_frozen_fields()?;
     let digest = prediction_digest(record);
-    match record.prediction_digest.as_deref() {
-        Some(stored) if stored == digest => {
-            if record.frozen_at.is_none() {
-                record.frozen_at = Some(frozen_at.to_string());
-            }
-            Ok(())
-        }
-        Some(stored) => Err(Error::PredictionMutated {
-            claim_id: record.claim_id.clone(),
-            expected_digest: stored.to_string(),
-            actual_digest: digest,
-        }),
-        None => {
-            record.prediction_digest = Some(digest);
-            record.frozen_at = Some(frozen_at.to_string());
-            Ok(())
-        }
+    if record.prediction_digest.is_some() {
+        require_frozen(record)?;
     }
+    if record.prediction_digest.is_none() || record.frozen_at.is_none() {
+        check_before(record, frozen_at, "resolution_at", &record.resolution_at)?;
+    }
+    let team = freeze_team(record, &digest, frozen_at)?;
+
+    record.prediction_digest = Some(digest);
+    record
+        .frozen_at
+        .get_or_insert_with(|| frozen_at.to_string());
+    record.team_forecasts = team;
+    Ok(())
+}
+
+fn freeze_team(
+    record: &PredictionRecord,
+    claim_digest: &str,
+    frozen_at: &str,
+) -> Result<Option<Vec<TeamForecast>>, Error> {
+    let Some(mut team) = record.team_forecasts.clone() else {
+        return Ok(None);
+    };
+    let invalid = |reason: String| Error::InvalidTeamForecast {
+        claim_id: record.claim_id.clone(),
+        reason,
+    };
+    let mut seen = BTreeSet::new();
+    for forecast in &mut team {
+        let id = forecast.forecaster_id.clone();
+        if id.trim().is_empty() {
+            return Err(invalid("a team forecast needs a forecaster_id".into()));
+        }
+        check_len("team forecaster_id", &id, MAX_ID_LEN)?;
+        check_len(
+            "team forecast note",
+            forecast.note.as_deref().unwrap_or(""),
+            MAX_TEXT_LEN,
+        )?;
+        check_probability(forecast.probability)?;
+        if id == record.forecaster_id {
+            return Err(invalid(format!(
+                "team forecaster {id} is the claim's own forecaster"
+            )));
+        }
+        if !seen.insert(id.clone()) {
+            return Err(invalid(format!("{id} has more than one team forecast")));
+        }
+        if forecast.forecast_digest.is_some() {
+            require_team_forecast(record, forecast)?;
+            continue;
+        }
+        if record.verdict.is_some() || record.actual_at.is_some() {
+            return Err(Error::ActualAlreadyRecorded {
+                claim_id: record.claim_id.clone(),
+            });
+        }
+        check_before(record, frozen_at, "resolution_at", &record.resolution_at)?;
+        // The freeze sets the time; a hand-written one is not evidence.
+        forecast.frozen_at = Some(frozen_at.to_string());
+        forecast.brier = None;
+        forecast.forecast_digest = Some(team_forecast_digest(claim_digest, forecast));
+    }
+    Ok(Some(team))
 }
 
 /// Confirm the record is frozen and its frozen fields have not changed.
@@ -34,15 +86,68 @@ pub fn require_frozen(record: &PredictionRecord) -> Result<String, Error> {
     check_digest(record)
 }
 
-/// A claim is scorable only if frozen before its resolution window starts:
-/// `frozen_at` precedes `resolution_at` (string compare on ISO 8601 dates).
-pub fn frozen_before_resolution(record: &PredictionRecord) -> bool {
-    match record.frozen_at.as_deref() {
-        Some(frozen) => {
-            frozen <= record.resolution_at.as_str()
-                || frozen.starts_with(record.resolution_at.as_str())
-        }
-        None => false,
+/// Confirm the record was frozen on an earlier calendar date than its
+/// `resolution_at`, and than its `actual_at` when an actual is recorded.
+/// Same-day freezes are refused: the result may already be known.
+pub fn require_frozen_in_time(record: &PredictionRecord) -> Result<(), Error> {
+    let frozen_at = record
+        .frozen_at
+        .as_deref()
+        .ok_or_else(|| Error::UnfrozenPrediction {
+            claim_id: record.claim_id.clone(),
+        })?;
+    require_in_time(record, frozen_at, record.actual_at.as_deref())
+}
+
+pub(crate) fn require_in_time(
+    record: &PredictionRecord,
+    frozen_at: &str,
+    actual_at: Option<&str>,
+) -> Result<(), Error> {
+    check_before(record, frozen_at, "resolution_at", &record.resolution_at)?;
+    match actual_at {
+        Some(at) => check_before(record, frozen_at, "actual_at", at),
+        None => Ok(()),
+    }
+}
+
+/// Confirm a team forecast is frozen, unchanged, and was frozen in time.
+pub fn require_team_forecast(
+    record: &PredictionRecord,
+    forecast: &TeamForecast,
+) -> Result<(), Error> {
+    let claim_digest = require_frozen(record)?;
+    let (Some(stored), Some(frozen_at)) = (
+        forecast.forecast_digest.as_deref(),
+        forecast.frozen_at.as_deref(),
+    ) else {
+        return Err(Error::UnfrozenPrediction {
+            claim_id: record.claim_id.clone(),
+        });
+    };
+    if stored != team_forecast_digest(&claim_digest, forecast) {
+        return Err(Error::TeamForecastMutated {
+            claim_id: record.claim_id.clone(),
+            forecaster_id: forecast.forecaster_id.clone(),
+        });
+    }
+    require_in_time(record, frozen_at, record.actual_at.as_deref())
+}
+
+fn check_before(
+    record: &PredictionRecord,
+    frozen_at: &str,
+    cutoff_field: &'static str,
+    cutoff: &str,
+) -> Result<(), Error> {
+    if iso_date("frozen_at", frozen_at)? < iso_date(cutoff_field, cutoff)? {
+        Ok(())
+    } else {
+        Err(Error::FrozenTooLate {
+            claim_id: record.claim_id.clone(),
+            frozen_at: frozen_at.to_string(),
+            cutoff: format!("{cutoff_field} {cutoff}"),
+        })
     }
 }
 

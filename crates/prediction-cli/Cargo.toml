@@ -21,6 +21,10 @@ name = "verdict"
 path = "../../tests/verdict.rs"
 
 [[test]]
+name = "integrity"
+path = "../../tests/integrity.rs"
+
+[[test]]
 name = "brier"
 path = "../../tests/brier.rs"
 

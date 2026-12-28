@@ -5,8 +5,9 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use prediction_domain::{
-    calibration_deciles, freeze, record_actual, require_frozen, score_by_source, score_claim,
-    ActualInput, Verdict,
+    calibration_deciles, freeze, record_actual, require_frozen, require_frozen_in_time,
+    require_team_forecast, score_by_source, score_by_team_forecaster, score_claim,
+    team_calibration_deciles, ActualInput, PredictionRecord, Verdict,
 };
 use prediction_store::{Store, StoreError};
 
@@ -165,7 +166,39 @@ fn cmd_record_actual(
         print!(" brier {b}");
     }
     println!();
+    print_team(&item.record);
     Ok(())
+}
+
+fn print_team(record: &PredictionRecord) {
+    for f in record.team() {
+        match f.brier {
+            Some(b) => println!("  team {} brier {b}", f.forecaster_id),
+            None => println!("  team {} not scored", f.forecaster_id),
+        }
+    }
+}
+
+/// Frozen claims and team forecasts that fail an integrity check. They are left
+/// out of every score, so the report has to say so.
+fn integrity_failures(records: &[&PredictionRecord]) -> Vec<serde_json::Value> {
+    let mut out = Vec::new();
+    for r in records.iter().filter(|r| r.prediction_digest.is_some()) {
+        let claim = require_frozen(r).and_then(|_| require_frozen_in_time(r));
+        if let Err(e) = claim {
+            out.push(serde_json::json!({
+                "claim_id": r.claim_id, "forecaster_id": r.forecaster_id, "code": e.code(),
+            }));
+        }
+        for f in r.team().iter().filter(|f| f.forecast_digest.is_some()) {
+            if let Err(e) = require_team_forecast(r, f) {
+                out.push(serde_json::json!({
+                    "claim_id": r.claim_id, "forecaster_id": f.forecaster_id, "code": e.code(),
+                }));
+            }
+        }
+    }
+    out
 }
 
 fn cmd_score(input: PathBuf, claim: &str) -> Result<(), Box<dyn std::error::Error>> {
@@ -194,6 +227,7 @@ fn cmd_score(input: PathBuf, claim: &str) -> Result<(), Box<dyn std::error::Erro
         Some(b) => println!(" brier {b}"),
         None => println!(),
     }
+    print_team(&item.record);
     Ok(())
 }
 
@@ -260,6 +294,7 @@ fn cmd_report(input: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
                 "verdict": r.verdict,
                 "verifier_id": r.verifier_id,
                 "brier": r.brier,
+                "team_forecasts": r.team(),
                 "resolution_at": r.resolution_at,
                 "data_notice": r.data_notice,
             })
@@ -268,6 +303,18 @@ fn cmd_report(input: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
     report.insert("claims".into(), serde_json::Value::Array(listed));
     report.insert("sources".into(), serde_json::to_value(&sources)?);
     report.insert("calibration_deciles".into(), serde_json::to_value(&calib)?);
+    report.insert(
+        "team".into(),
+        serde_json::to_value(score_by_team_forecaster(&records))?,
+    );
+    report.insert(
+        "team_calibration_deciles".into(),
+        serde_json::to_value(team_calibration_deciles(&records))?,
+    );
+    report.insert(
+        "integrity_failures".into(),
+        serde_json::Value::Array(integrity_failures(&records)),
+    );
     report.insert(
         "decisions".into(),
         serde_json::to_value(

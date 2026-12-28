@@ -4,10 +4,13 @@
 //! lower is better; Wilson two-sided `z = 1.959963984540054`). Not imported
 //! from any other crate.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 use crate::error::Error;
-use crate::record::{DecisionRecord, PredictionRecord, Verdict};
+use crate::freeze::{require_frozen, require_frozen_in_time, require_team_forecast};
+use crate::record::{DecisionRecord, PredictionRecord, TeamForecast, Verdict};
 
 /// Two-sided 95% z used by the Wilson interval.
 pub const WILSON_Z: f64 = 1.959_963_984_540_054;
@@ -107,17 +110,37 @@ pub struct SourceScore {
 /// Build calibration deciles on Brier-set claims (stated `p`, resolved, non-void).
 #[must_use]
 pub fn calibration_deciles(records: &[&PredictionRecord]) -> Vec<CalibrationBucket> {
+    deciles(records.iter().filter_map(|r| source_pair(r)))
+}
+
+/// Calibration deciles over the team's own frozen forecasts.
+#[must_use]
+pub fn team_calibration_deciles(records: &[&PredictionRecord]) -> Vec<CalibrationBucket> {
+    deciles(
+        records
+            .iter()
+            .flat_map(|r| r.team().iter().filter_map(|f| team_pair(r, f))),
+    )
+}
+
+/// `(p, o)` for the source's own forecast, if it is in the Brier set.
+fn source_pair(record: &PredictionRecord) -> Option<(f64, f64)> {
+    if !record.in_brier_set() {
+        return None;
+    }
+    Some((record.probability?, record.brier_outcome()?))
+}
+
+/// `(p, o)` for a team forecast that is frozen, unchanged, in time and settled.
+fn team_pair(record: &PredictionRecord, forecast: &TeamForecast) -> Option<(f64, f64)> {
+    require_team_forecast(record, forecast).ok()?;
+    Some((forecast.probability, record.brier_outcome()?))
+}
+
+fn deciles(pairs: impl Iterator<Item = (f64, f64)>) -> Vec<CalibrationBucket> {
     let mut buckets: Vec<(usize, usize)> = vec![(0, 0); 10]; // (successes, n)
-    for r in records {
-        let Some(p) = r.probability else { continue };
-        let Some(y) = r.brier_outcome() else { continue };
-        if !r.in_brier_set() {
-            continue;
-        }
-        let mut idx = (p * 10.0).floor() as usize;
-        if idx > 9 {
-            idx = 9;
-        }
+    for (p, y) in pairs {
+        let idx = ((p * 10.0).floor() as usize).min(9);
         buckets[idx].1 += 1;
         if y == 1.0 {
             buckets[idx].0 += 1;
@@ -146,62 +169,82 @@ pub fn calibration_deciles(records: &[&PredictionRecord]) -> Vec<CalibrationBuck
 /// Per-source means. A source is not ranked when scored `n` is below 10.
 #[must_use]
 pub fn score_by_source(records: &[&PredictionRecord]) -> Vec<SourceScore> {
-    use std::collections::BTreeMap;
-    let mut groups: BTreeMap<String, Vec<&PredictionRecord>> = BTreeMap::new();
+    let mut groups: BTreeMap<&str, Vec<&PredictionRecord>> = BTreeMap::new();
     for r in records {
-        groups.entry(r.forecaster_id.clone()).or_default().push(*r);
+        groups.entry(&r.forecaster_id).or_default().push(r);
     }
     groups
         .into_iter()
         .map(|(source, recs)| {
-            let void_count = recs
-                .iter()
-                .filter(|r| r.verdict == Some(Verdict::Void))
-                .count();
-            let scored: Vec<(&PredictionRecord, f64, f64)> = recs
-                .iter()
-                .filter_map(|r| {
-                    let p = r.probability?;
-                    let y = r.brier_outcome()?;
-                    if r.in_brier_set() {
-                        Some((*r, p, y))
-                    } else {
-                        None
-                    }
-                })
-                .collect();
-            let scores: Vec<f64> = scored
-                .iter()
-                .map(|(_, p, y)| binary_brier(*p, *y))
-                .collect();
-            let outcomes: Vec<f64> = scored.iter().map(|(_, _, y)| *y).collect();
-            let n = scores.len();
-            let mean = mean_brier(&scores);
-            let successes = outcomes.iter().filter(|y| **y == 1.0).count();
-            let pi = empirical_or_stated_pi(&recs, &outcomes);
-            let base_rate_brier = pi.and_then(|pi| constant_forecaster_brier(pi, &outcomes));
-            SourceScore {
-                source,
-                n,
-                mean_brier: mean,
-                successes,
-                hit_rate: if n == 0 {
-                    None
-                } else {
-                    Some(successes as f64 / n as f64)
-                },
-                wilson_95: wilson_95(successes, n),
-                void_count,
-                ranked: n >= 10,
-                skill_vs_coin: mean.and_then(|b| skill(b, COIN_BRIER)),
-                skill_vs_base_rate: match (mean, base_rate_brier) {
-                    (Some(b), Some(r)) => skill(b, r),
-                    _ => None,
-                },
-                base_rate_pi: pi,
-            }
+            let pairs: Vec<_> = recs.iter().filter_map(|r| source_pair(r)).collect();
+            aggregate(source, &recs, &pairs)
         })
         .collect()
+}
+
+/// Per-forecaster means over the team's own frozen forecasts, kept apart from
+/// the sources'. The same n ≥ 10 ranking rule applies.
+#[must_use]
+pub fn score_by_team_forecaster(records: &[&PredictionRecord]) -> Vec<SourceScore> {
+    type Group<'a> = (Vec<&'a PredictionRecord>, Vec<(f64, f64)>);
+    let mut groups: BTreeMap<&str, Group> = BTreeMap::new();
+    for r in records {
+        for f in r.team() {
+            let (recs, pairs) = groups.entry(&f.forecaster_id).or_default();
+            recs.push(r);
+            pairs.extend(team_pair(r, f));
+        }
+    }
+    groups
+        .into_iter()
+        .map(|(id, (recs, pairs))| aggregate(id, &recs, &pairs))
+        .collect()
+}
+
+fn aggregate(source: &str, recs: &[&PredictionRecord], pairs: &[(f64, f64)]) -> SourceScore {
+    let void_count = recs
+        .iter()
+        .filter(|r| r.verdict == Some(Verdict::Void))
+        .count();
+    let scores: Vec<f64> = pairs.iter().map(|(p, y)| binary_brier(*p, *y)).collect();
+    let outcomes: Vec<f64> = pairs.iter().map(|(_, y)| *y).collect();
+    let n = scores.len();
+    let mean = mean_brier(&scores);
+    let successes = outcomes.iter().filter(|y| **y == 1.0).count();
+    let pi = empirical_or_stated_pi(recs, &outcomes);
+    let base_rate_brier = pi.and_then(|pi| constant_forecaster_brier(pi, &outcomes));
+    SourceScore {
+        source: source.to_string(),
+        n,
+        mean_brier: mean,
+        successes,
+        hit_rate: if n == 0 {
+            None
+        } else {
+            Some(successes as f64 / n as f64)
+        },
+        wilson_95: wilson_95(successes, n),
+        void_count,
+        ranked: n >= 10,
+        skill_vs_coin: mean.and_then(|b| skill(b, COIN_BRIER)),
+        skill_vs_base_rate: match (mean, base_rate_brier) {
+            (Some(b), Some(r)) => skill(b, r),
+            _ => None,
+        },
+        base_rate_pi: pi,
+    }
+}
+
+/// Write each team forecast's Brier. One that cannot be scored gets none.
+pub(crate) fn score_team(record: &mut PredictionRecord) {
+    let briers: Vec<Option<f64>> = record
+        .team()
+        .iter()
+        .map(|f| team_pair(record, f).map(|(p, y)| binary_brier(p, y)))
+        .collect();
+    for (forecast, brier) in record.team_forecasts.iter_mut().flatten().zip(briers) {
+        forecast.brier = brier;
+    }
 }
 
 fn empirical_or_stated_pi(recs: &[&PredictionRecord], outcomes: &[f64]) -> Option<f64> {
@@ -246,7 +289,13 @@ pub fn score_claim(
     decision: Option<&DecisionRecord>,
     frozen_prediction_ids: &[String],
 ) -> Result<Option<f64>, Error> {
-    crate::freeze::require_frozen(record)?;
+    require_frozen(record)?;
+    require_frozen_in_time(record)?;
+    for forecast in record.team() {
+        if forecast.forecast_digest.is_some() {
+            require_team_forecast(record, forecast)?;
+        }
+    }
     if let Some(d) = decision {
         d.validate_for_score(frozen_prediction_ids)?;
     } else if record
@@ -268,6 +317,7 @@ pub fn score_claim(
             decision_id: record.claim_id.clone(),
         });
     }
+    score_team(record);
     if record.verdict == Some(Verdict::Void) {
         record.brier = None;
         return Ok(None);

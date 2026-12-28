@@ -6,7 +6,7 @@ use serde::Serialize;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
-use crate::record::PredictionRecord;
+use crate::record::{PredictionRecord, TeamForecast};
 
 /// Frozen-field view used as the digest input. Outcome, notices, team forecasts,
 /// `frozen_at` and `prediction_digest` are excluded.
@@ -98,9 +98,26 @@ impl<'a> FrozenView<'a> {
 pub fn prediction_digest(record: &PredictionRecord) -> String {
     let view = FrozenView::from_record(record);
     let value = serde_json::to_value(view).expect("frozen view is always serializable");
-    let canonical = canonical_json(&value);
+    sha256_hex(&value)
+}
+
+/// SHA-256 hex digest of a team forecast. It covers the claim's own digest, so
+/// a forecast cannot be moved to another claim, and `frozen_at`, so it cannot
+/// be backdated on its own.
+#[must_use]
+pub fn team_forecast_digest(claim_digest: &str, forecast: &TeamForecast) -> String {
+    sha256_hex(&serde_json::json!({
+        "prediction_digest": claim_digest,
+        "forecaster_id": forecast.forecaster_id,
+        "probability": forecast.probability,
+        "frozen_at": forecast.frozen_at,
+        "note": forecast.note,
+    }))
+}
+
+fn sha256_hex(value: &Value) -> String {
     let mut hasher = Sha256::new();
-    hasher.update(canonical.as_bytes());
+    hasher.update(canonical_json(value).as_bytes());
     hex_encode(&hasher.finalize())
 }
 

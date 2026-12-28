@@ -22,8 +22,10 @@ Hexagonal layout:
 - Calibration uses the Wilson score interval at 95% (`z = 1.959963984540054`) on the hit rate in each probability decile. Every bucket shows `n` and the interval.
 - A source whose scored `n` is below 10 is not ranked.
 - A claim with no frozen `p` is verdict-only and is not in the Brier set.
+- A claim must be frozen on an earlier calendar date than its `resolution_at` and its `actual_at`. A same-day freeze is refused, because the result may already be known. `frozen_at` is supplied by the caller, so the commit that adds the freeze is the evidence for when it happened.
+- Your own forecast on someone else's claim goes in `team_forecasts` (below). It is scored under your id and never as the source's.
 
-Numeric claims also run a reach-the-target arithmetic (pass / inconclusive / fail). That maps onto the headline as pass → `true`; fail or inconclusive → `false`, with inconclusive kept in `verdict_detail`.
+Numeric claims also run a reach-the-target arithmetic (pass / inconclusive / fail). A non-zero `tolerance` makes the target a two-sided band, `target_value ± tolerance` with both ends included, so overshooting it is a miss. Without a tolerance the target is a floor (`direction: up`) or a ceiling (`down`). A `baseline_value` is optional; it is only needed to tell inconclusive (moved toward the target, fell short) from fail. That maps onto the headline as pass → `true`; fail or inconclusive → `false`, with inconclusive kept in `verdict_detail`.
 
 ## Build and test
 
@@ -58,9 +60,21 @@ prediction-tracker score --input fixtures/public-claims --claim example-rain-cit
 prediction-tracker report --input fixtures/public-claims
 ```
 
+### Team forecasts
+
+Add an entry to a claim file, then run `freeze` on that claim:
+
+```json
+"team_forecasts": [{ "forecaster_id": "your-id", "probability": 0.2 }]
+```
+
+`freeze` writes the entry's `frozen_at` and a `forecast_digest` that covers the claim, the forecaster, the probability, the time and the note. This also works on a claim that is already frozen, until its resolution date or its recorded actual. Each forecaster gets one forecast per claim, and a team forecaster cannot be the claim's verifier. The report scores them under `team` and `team_calibration_deciles`.
+
+Frozen claims or team forecasts that were changed or frozen too late are left out of every score and listed under `integrity_failures`.
+
 The report provenance field is `"throwaway / local fixtures"`.
 
-Refuse paths (non-zero exit, message starts with the code): `PredictionMutated`, `UnfrozenPrediction`, `VerifierIsForecaster`, `ActualEvidenceMissing`, `VerdictIsComputed`, `DecisionMissingProblemId`, `DecisionMissingFrozenPrediction`.
+Refuse paths (non-zero exit, message starts with the code): `PredictionMutated`, `UnfrozenPrediction`, `FrozenTooLate`, `TeamForecastMutated`, `InvalidTeamForecast`, `InvalidDate`, `VerifierIsForecaster`, `ActualEvidenceMissing`, `VerdictIsComputed`, `DecisionMissingProblemId`, `DecisionMissingFrozenPrediction`.
 
 Input limits, set in S1: source and evidence URLs at most 2,048 bytes and must be `https://`; exact quotes at most 8,192 bytes; long text fields at most 16,384 bytes; a claim file at most 65,536 bytes.
 
