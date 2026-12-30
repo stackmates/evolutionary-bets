@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::Error;
 use crate::freeze::{require_frozen, require_frozen_in_time, require_team_forecast};
 use crate::record::{DecisionRecord, PredictionRecord, TeamForecast, Verdict};
+use crate::verdict::require_false_not_early;
 
 /// Two-sided 95% z used by the Wilson interval.
 pub const WILSON_Z: f64 = 1.959_963_984_540_054;
@@ -134,6 +135,7 @@ fn source_pair(record: &PredictionRecord) -> Option<(f64, f64)> {
 /// `(p, o)` for a team forecast that is frozen, unchanged, in time and settled.
 fn team_pair(record: &PredictionRecord, forecast: &TeamForecast) -> Option<(f64, f64)> {
     require_team_forecast(record, forecast).ok()?;
+    require_false_not_early(record).ok()?;
     Some((forecast.probability, record.brier_outcome()?))
 }
 
@@ -291,6 +293,7 @@ pub fn score_claim(
 ) -> Result<Option<f64>, Error> {
     require_frozen(record)?;
     require_frozen_in_time(record)?;
+    require_false_not_early(record)?;
     for forecast in record.team() {
         if forecast.forecast_digest.is_some() {
             require_team_forecast(record, forecast)?;

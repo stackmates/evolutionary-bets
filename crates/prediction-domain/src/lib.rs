@@ -23,4 +23,4 @@ pub use score::{
     score_by_team_forecaster, score_claim, skill, team_calibration_deciles, wilson_95,
     CalibrationBucket, Interval, SourceScore, COIN_BRIER, WILSON_Z,
 };
-pub use verdict::{compute_numeric, record_actual, ActualInput};
+pub use verdict::{compute_numeric, record_actual, require_false_not_early, ActualInput};

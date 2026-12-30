@@ -2,7 +2,7 @@
 
 use crate::error::Error;
 use crate::freeze::{require_frozen, require_in_time, require_team_forecast};
-use crate::limits::{check_finite, check_https_uri, check_len, MAX_ID_LEN, MAX_TEXT_LEN};
+use crate::limits::{check_finite, check_https_uri, check_len, iso_date, MAX_ID_LEN, MAX_TEXT_LEN};
 use crate::record::{Direction, PredictionRecord, ThresholdVerdict, Verdict, VerdictDetail};
 
 /// Facts the verifier records. The program, not the verifier, sets the verdict.
@@ -86,6 +86,7 @@ pub fn record_actual(record: &mut PredictionRecord, input: ActualInput) -> Resul
     }
 
     let computed = compute_settlement(record, &input)?;
+    check_false_not_early(record, computed.verdict, &input.actual_at)?;
 
     if let Some(supplied) = input.caller_verdict {
         if supplied != computed.verdict {
@@ -111,6 +112,34 @@ pub fn record_actual(record: &mut PredictionRecord, input: ActualInput) -> Resul
     record.brier = computed.brier;
     crate::score::score_team(record);
     Ok(computed.verdict)
+}
+
+/// Confirm a recorded `false` was observed on or after the deadline date.
+/// `true` and `void` may settle early; so may a claim with no verdict yet.
+pub fn require_false_not_early(record: &PredictionRecord) -> Result<(), Error> {
+    match (record.verdict, record.actual_at.as_deref()) {
+        (Some(verdict), Some(at)) => check_false_not_early(record, verdict, at),
+        _ => Ok(()),
+    }
+}
+
+/// The program cannot tell "not yet" from "never", so every `false` waits for
+/// the deadline. Dates compare as written, like the freeze check.
+fn check_false_not_early(
+    record: &PredictionRecord,
+    verdict: Verdict,
+    actual_at: &str,
+) -> Result<(), Error> {
+    if verdict == Verdict::False
+        && iso_date("actual_at", actual_at)? < iso_date("resolution_at", &record.resolution_at)?
+    {
+        return Err(Error::FalseBeforeDeadline {
+            claim_id: record.claim_id.clone(),
+            actual_at: actual_at.to_string(),
+            resolution_at: record.resolution_at.clone(),
+        });
+    }
+    Ok(())
 }
 
 struct Computed {

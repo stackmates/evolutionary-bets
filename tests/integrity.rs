@@ -5,8 +5,8 @@ use std::fs;
 use std::path::PathBuf;
 
 use prediction_domain::{
-    freeze, record_actual, require_frozen, score_by_source, score_by_team_forecaster, ActualInput,
-    PredictionRecord, TeamForecast, Verdict,
+    freeze, record_actual, require_false_not_early, require_frozen, score_by_source,
+    score_by_team_forecaster, ActualInput, Direction, PredictionRecord, TeamForecast, Verdict,
 };
 use serde_json::json;
 
@@ -195,6 +195,82 @@ fn a_numeric_claim_that_could_not_be_settled_is_refused_at_freeze() {
     );
     r.tolerance = Some(1.0);
     freeze(&mut r, "2024-01-01").unwrap();
+}
+
+#[test]
+fn a_claim_cannot_settle_false_before_its_deadline() {
+    let mut r = with_team(0.2);
+    freeze(&mut r, "2024-01-01").unwrap();
+    let frozen = r.clone();
+    for at in ["2024-01-02", "2024-01-09T23:59:00Z"] {
+        let err = record_actual(&mut r, actual("bob", at, 0.0)).unwrap_err();
+        assert_eq!(err.code(), "FalseBeforeDeadline");
+        assert_eq!(r, frozen, "a refused actual must not change the record");
+    }
+    for at in ["2024-01-10", "2024-01-10T00:00:00Z", "2024-02-01"] {
+        let v = record_actual(&mut frozen.clone(), actual("bob", at, 0.0)).unwrap();
+        assert_eq!(v, Verdict::False, "{at}");
+    }
+}
+
+#[test]
+fn true_and_void_can_settle_early_or_on_the_deadline() {
+    let mut r = claim();
+    freeze(&mut r, "2024-01-01").unwrap();
+    for at in ["2024-01-02", "2024-01-10"] {
+        let v = record_actual(&mut r.clone(), actual("bob", at, 1.0)).unwrap();
+        assert_eq!(v, Verdict::True, "{at}");
+        let mut void = actual("bob", at, 0.0);
+        void.void_reason = Some("the named source is gone".into());
+        assert_eq!(record_actual(&mut r.clone(), void).unwrap(), Verdict::Void);
+    }
+}
+
+#[test]
+fn a_numeric_claim_short_of_its_target_waits_for_the_deadline() {
+    let mut r = claim();
+    r.metric_id = Some("n".into());
+    r.direction = Some(Direction::Up);
+    r.baseline_value = Some(0.0);
+    r.target_value = Some(2.0);
+    freeze(&mut r, "2024-01-01").unwrap();
+    for miss in [0.0, 1.0] {
+        let err = record_actual(&mut r.clone(), actual("bob", "2024-01-05", miss)).unwrap_err();
+        assert_eq!(err.code(), "FalseBeforeDeadline", "{miss}");
+        let v = record_actual(&mut r.clone(), actual("bob", "2024-01-10", miss)).unwrap();
+        assert_eq!(v, Verdict::False, "{miss}");
+    }
+    let v = record_actual(&mut r, actual("bob", "2024-01-05", 2.0)).unwrap();
+    assert_eq!(v, Verdict::True);
+}
+
+#[test]
+fn an_early_false_already_on_file_is_not_scored() {
+    let mut r = with_team(0.2);
+    freeze(&mut r, "2024-01-01").unwrap();
+    record_actual(&mut r, actual("bob", "2024-01-10", 0.0)).unwrap();
+    assert_eq!(score_by_source(&[&r])[0].n, 1);
+    r.actual_at = Some("2024-01-09".into());
+    assert_eq!(
+        require_false_not_early(&r).unwrap_err().code(),
+        "FalseBeforeDeadline"
+    );
+    assert_eq!(score_by_source(&[&r])[0].n, 0);
+    assert_eq!(score_by_team_forecaster(&[&r])[0].n, 0);
+}
+
+#[test]
+fn the_2027_researcher_claim_cannot_be_broken_in_2026() {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures/public-claims/sourced/aifp-sar-2027.json");
+    let r: PredictionRecord = serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+    let settle = |at, v| record_actual(&mut r.clone(), actual("bob", at, v));
+    assert_eq!(
+        settle("2026-12-31", 0.0).unwrap_err().code(),
+        "FalseBeforeDeadline"
+    );
+    assert_eq!(settle("2027-12-31", 0.0).unwrap(), Verdict::False);
+    assert_eq!(settle("2027-06-01", 1.0).unwrap(), Verdict::True);
 }
 
 /// Values chosen from each claim's frozen `resolution_rule`, ends included.

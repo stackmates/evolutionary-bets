@@ -18,6 +18,11 @@ pub enum Error {
         frozen_at: String,
         cutoff: String,
     },
+    FalseBeforeDeadline {
+        claim_id: String,
+        actual_at: String,
+        resolution_at: String,
+    },
     TeamForecastMutated {
         claim_id: String,
         forecaster_id: String,
@@ -85,6 +90,7 @@ impl Error {
             Self::PredictionMutated { .. } => "PredictionMutated",
             Self::UnfrozenPrediction { .. } => "UnfrozenPrediction",
             Self::FrozenTooLate { .. } => "FrozenTooLate",
+            Self::FalseBeforeDeadline { .. } => "FalseBeforeDeadline",
             Self::TeamForecastMutated { .. } => "TeamForecastMutated",
             Self::InvalidTeamForecast { .. } => "InvalidTeamForecast",
             Self::InvalidDate { .. } => "InvalidDate",
@@ -124,6 +130,13 @@ impl Error {
                 cutoff,
             } => format!(
                 "claim {claim_id}: frozen at {frozen_at}, which is not on an earlier date than {cutoff}"
+            ),
+            Self::FalseBeforeDeadline {
+                claim_id,
+                actual_at,
+                resolution_at,
+            } => format!(
+                "claim {claim_id}: cannot settle false at {actual_at}, before its deadline {resolution_at}; record the miss on or after that date"
             ),
             Self::TeamForecastMutated {
                 claim_id,
