@@ -58,3 +58,61 @@ pub fn check_probability(value: f64) -> Result<(), Error> {
         })
     }
 }
+
+/// The calendar date, as written, of an ISO 8601 date or timestamp. The result
+/// is the `YYYY-MM-DD` prefix, so two results compare in date order.
+pub fn iso_date<'a>(field: &'static str, value: &'a str) -> Result<&'a str, Error> {
+    let invalid = || Error::InvalidDate {
+        field,
+        value: value.to_string(),
+    };
+    let date = value.get(..10).ok_or_else(invalid)?;
+    let rest = &value[10..];
+    let shape_ok = date.bytes().enumerate().all(|(i, b)| match i {
+        4 | 7 => b == b'-',
+        _ => b.is_ascii_digit(),
+    });
+    let in_range = |range: std::ops::Range<usize>, max: u32| {
+        date[range]
+            .parse::<u32>()
+            .is_ok_and(|n| (1..=max).contains(&n))
+    };
+    if shape_ok
+        && in_range(5..7, 12)
+        && in_range(8..10, 31)
+        && (rest.is_empty() || rest.starts_with('T'))
+    {
+        Ok(date)
+    } else {
+        Err(invalid())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn iso_date_takes_the_date_and_refuses_anything_else() {
+        assert_eq!(iso_date("d", "2024-01-03").unwrap(), "2024-01-03");
+        assert_eq!(
+            iso_date("d", "2026-11-14T08:22:00+13:00").unwrap(),
+            "2026-11-14"
+        );
+        for bad in [
+            "",
+            "soon",
+            "2024-13-01",
+            "2024-01-00",
+            "2024-1-03",
+            "2024-01-031",
+            "2024/01/03",
+        ] {
+            assert_eq!(
+                iso_date("d", bad).unwrap_err().code(),
+                "InvalidDate",
+                "{bad}"
+            );
+        }
+    }
+}

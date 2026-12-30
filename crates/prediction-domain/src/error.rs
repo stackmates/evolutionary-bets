@@ -13,6 +13,23 @@ pub enum Error {
     UnfrozenPrediction {
         claim_id: String,
     },
+    FrozenTooLate {
+        claim_id: String,
+        frozen_at: String,
+        cutoff: String,
+    },
+    TeamForecastMutated {
+        claim_id: String,
+        forecaster_id: String,
+    },
+    InvalidTeamForecast {
+        claim_id: String,
+        reason: String,
+    },
+    InvalidDate {
+        field: &'static str,
+        value: String,
+    },
     VerifierIsForecaster {
         id: String,
     },
@@ -67,6 +84,10 @@ impl Error {
         match self {
             Self::PredictionMutated { .. } => "PredictionMutated",
             Self::UnfrozenPrediction { .. } => "UnfrozenPrediction",
+            Self::FrozenTooLate { .. } => "FrozenTooLate",
+            Self::TeamForecastMutated { .. } => "TeamForecastMutated",
+            Self::InvalidTeamForecast { .. } => "InvalidTeamForecast",
+            Self::InvalidDate { .. } => "InvalidDate",
             Self::VerifierIsForecaster { .. } => "VerifierIsForecaster",
             Self::ActualEvidenceMissing { .. } => "ActualEvidenceMissing",
             Self::VerdictIsComputed { .. } => "VerdictIsComputed",
@@ -96,6 +117,25 @@ impl Error {
             ),
             Self::UnfrozenPrediction { claim_id } => {
                 format!("claim {claim_id} has no prediction_digest; freeze it first")
+            }
+            Self::FrozenTooLate {
+                claim_id,
+                frozen_at,
+                cutoff,
+            } => format!(
+                "claim {claim_id}: frozen at {frozen_at}, which is not on an earlier date than {cutoff}"
+            ),
+            Self::TeamForecastMutated {
+                claim_id,
+                forecaster_id,
+            } => format!(
+                "claim {claim_id}: team forecast by {forecaster_id} does not match its frozen digest"
+            ),
+            Self::InvalidTeamForecast { claim_id, reason } => {
+                format!("claim {claim_id}: {reason}")
+            }
+            Self::InvalidDate { field, value } => {
+                format!("{field} must start with a YYYY-MM-DD date, got {value}")
             }
             Self::VerifierIsForecaster { id } => {
                 format!("verifier_id {id} must differ from forecaster_id")

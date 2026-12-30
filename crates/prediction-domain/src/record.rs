@@ -92,8 +92,10 @@ pub fn known_str(s: &str) -> Option<&str> {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VerdictDetail {
-    pub predicted_change: f64,
-    pub actual_change: f64,
+    /// `None` when the claim states a target but no baseline.
+    pub predicted_change: Option<f64>,
+    /// `None` when the claim states a target but no baseline.
+    pub actual_change: Option<f64>,
     pub error: f64,
     pub accuracy: Option<f64>,
     pub threshold_verdict: ThresholdVerdict,
@@ -101,6 +103,7 @@ pub struct VerdictDetail {
 
 /// A team forecast recorded against a public-sourced claim. This is not the
 /// original source's probability and does not put the source's row in the Brier set.
+/// `freeze` writes `frozen_at` and `forecast_digest`; an unfrozen one is never scored.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TeamForecast {
     pub forecaster_id: String,
@@ -109,6 +112,10 @@ pub struct TeamForecast {
     pub frozen_at: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forecast_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub brier: Option<f64>,
 }
 
 /// One prediction record: frozen fields, optional probability, optional outcome.
@@ -209,13 +216,20 @@ fn default_version() -> u32 {
 
 impl PredictionRecord {
     /// A claim is in the Brier set only when it has a frozen probability and a
-    /// non-void settlement with `o` in {0, 1}.
+    /// non-void settlement with `o` in {0, 1}, was frozen in time, and has not
+    /// changed since.
     #[must_use]
     pub fn in_brier_set(&self) -> bool {
         self.probability.is_some()
             && self.verdict.is_some()
             && self.verdict != Some(Verdict::Void)
-            && self.prediction_digest.is_some()
+            && crate::freeze::require_frozen(self).is_ok()
+            && crate::freeze::require_frozen_in_time(self).is_ok()
+    }
+
+    #[must_use]
+    pub fn team(&self) -> &[TeamForecast] {
+        self.team_forecasts.as_deref().unwrap_or_default()
     }
 
     #[must_use]
@@ -226,6 +240,13 @@ impl PredictionRecord {
     #[must_use]
     pub fn is_binary_event(&self) -> bool {
         self.metric_id.is_none() && self.target_value.is_none() && self.baseline_value.is_none()
+    }
+
+    /// Half-width of a two-sided target band. A non-zero `tolerance` means
+    /// `target_value ± tolerance`; without one the target is a floor or ceiling.
+    #[must_use]
+    pub fn band(&self) -> Option<f64> {
+        self.tolerance.filter(|t| *t > 0.0)
     }
 
     /// Binary outcome `o` used for Brier: 1 if true, 0 if false, None if void or unresolved.
@@ -303,6 +324,21 @@ impl PredictionRecord {
         if let (Some(b), Some(t)) = (self.baseline_value, self.target_value) {
             if (b - t).abs() == 0.0 {
                 return Err(Error::TargetEqualsBaseline);
+            }
+        }
+        // Refuse a numeric claim that could never be settled.
+        if !self.is_binary_event() {
+            if self.target_value.is_none() {
+                return Err(Error::MissingRequiredField {
+                    claim_id: id.into(),
+                    field: "target_value",
+                });
+            }
+            if self.band().is_none() && self.direction.is_none() {
+                return Err(Error::MissingRequiredField {
+                    claim_id: id.into(),
+                    field: "direction (or a non-zero tolerance)",
+                });
             }
         }
         if let Some(notice) = &self.data_notice {

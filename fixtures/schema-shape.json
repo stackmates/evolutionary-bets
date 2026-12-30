@@ -39,6 +39,14 @@
     "prediction_digest",
     "frozen_at"
   ],
+  "team_forecasts": [
+    "forecaster_id",
+    "probability",
+    "note",
+    "frozen_at",
+    "forecast_digest",
+    "brier"
+  ],
   "outcome": [
     "actual_value",
     "actual_at",
