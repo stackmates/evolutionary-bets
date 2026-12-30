@@ -216,8 +216,8 @@ fn default_version() -> u32 {
 
 impl PredictionRecord {
     /// A claim is in the Brier set only when it has a frozen probability and a
-    /// non-void settlement with `o` in {0, 1}, was frozen in time, and has not
-    /// changed since.
+    /// non-void settlement with `o` in {0, 1}, was frozen in time, was not
+    /// settled false early, and has not changed since.
     #[must_use]
     pub fn in_brier_set(&self) -> bool {
         self.probability.is_some()
@@ -225,6 +225,7 @@ impl PredictionRecord {
             && self.verdict != Some(Verdict::Void)
             && crate::freeze::require_frozen(self).is_ok()
             && crate::freeze::require_frozen_in_time(self).is_ok()
+            && crate::verdict::require_false_not_early(self).is_ok()
     }
 
     #[must_use]

@@ -5,9 +5,9 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use prediction_domain::{
-    calibration_deciles, freeze, record_actual, require_frozen, require_frozen_in_time,
-    require_team_forecast, score_by_source, score_by_team_forecaster, score_claim,
-    team_calibration_deciles, ActualInput, PredictionRecord, Verdict,
+    calibration_deciles, freeze, record_actual, require_false_not_early, require_frozen,
+    require_frozen_in_time, require_team_forecast, score_by_source, score_by_team_forecaster,
+    score_claim, team_calibration_deciles, ActualInput, PredictionRecord, Verdict,
 };
 use prediction_store::{Store, StoreError};
 
@@ -184,7 +184,9 @@ fn print_team(record: &PredictionRecord) {
 fn integrity_failures(records: &[&PredictionRecord]) -> Vec<serde_json::Value> {
     let mut out = Vec::new();
     for r in records.iter().filter(|r| r.prediction_digest.is_some()) {
-        let claim = require_frozen(r).and_then(|_| require_frozen_in_time(r));
+        let claim = require_frozen(r)
+            .and_then(|_| require_frozen_in_time(r))
+            .and_then(|_| require_false_not_early(r));
         if let Err(e) = claim {
             out.push(serde_json::json!({
                 "claim_id": r.claim_id, "forecaster_id": r.forecaster_id, "code": e.code(),
