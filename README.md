@@ -1,5 +1,14 @@
 # prediction-tracker
 
+This repository helps people think further ahead and get ready for what might come. It does that in two ways:
+
+- **Make your own bet.** The [bet page](bets/bet-page.md) takes one bet about the future, gives it a date and a level of confidence, and works back to something you can do this month. See a [made-up example](bets/example-bookkeeper.md). Keep your filled-in page private, outside this public repository.
+- **Hold public forecasts to their dates.** The tracker below locks what a forecaster said, then checks it when the date comes.
+
+For more dated predictions and prompts to think with, see [Who should you believe about the future?](https://www.dreamineering.com/dream/future/)
+
+## The tracker
+
 A file-based scored-prediction tracker. Freeze a claim with its exact words, source, criteria and deadline; record a measured actual from a named public source; let the program compute a `true`, `false` or `void` verdict; and score resolved forecasts with the binary Brier score and a Wilson 95% interval.
 
 This is a local CLI and a public dataset. It does not talk to a production database.
